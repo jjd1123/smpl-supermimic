@@ -29,12 +29,20 @@ smpl-supermimic/
 │   ├── engine/                        # CapturableMuon, curriculum, BPTT learner, SMPLTrackerRunner
 │   ├── eval/                          # 138-clip AMASS closed-loop evaluation (PHC 0.5m)
 │   └── cli/                           # Train & eval CLI modules
+├── docs/
+│   ├── TECHNICAL_CHOICES_AND_PITFALLS.md  # Architecture choices & engineering pitfalls
+│   └── EXPERIMENT_LOG.md                  # H200 throughput, 0->5k curves & 100k+ ablations
 ├── scripts/
 │   ├── train.py                       # Training entrypoint
 │   ├── eval.py                        # AMASS-138 evaluation entrypoint
 │   └── custom_actor_example.py        # Self-contained custom Residual MLP actor plugin example
 └── tests/                             # Unit & GPU smoke tests
 ```
+
+## Documentation
+
+- **[`docs/TECHNICAL_CHOICES_AND_PITFALLS.md`](docs/TECHNICAL_CHOICES_AND_PITFALLS.md)**: Detailed rationale behind MaxCoord + 32-step differentiable world-model BPTT, 3-hinge SMPL analytic IK disambiguation, world-frame PHC rewards, CUDA-graph invariants, decoupled `CapturableMuon + Adam` spike guards, and metric-gated curriculum.
+- **[`docs/EXPERIMENT_LOG.md`](docs/EXPERIMENT_LOG.md)**: Single-H200 throughput profile (~30.4k SPS), 11-minute 0→5k convergence benchmarks comparing built-in `fsq_ae (64×9)` vs external plugin `custom_res_mlp`, and full-scale 100k+ AMASS-138 ablation tables (`99.28%` success / `<50 mm` Global MPJPE).
 
 ## Quick Start
 
