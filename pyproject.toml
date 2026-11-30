@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smpl-mimic"
+version = "0.1.0"
+description = "Accelerated SMPL whole-body motion tracker training on AMASS powered by SuperMimic differentiable world models"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+  "mjlab[cu126]",
+  "supermimic",
+  "warp-lang==1.17.0",
+]
+
+[project.scripts]
+smpl-mimic-train = "smpl_mimic.cli.train:main"
+smpl-mimic-eval = "smpl_mimic.cli.eval:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+smpl_mimic = ["assets/mjcf/*.xml"]
+
+[tool.uv.sources]
+mjlab = { path = "third_party/mjlab_research", editable = true }
+supermimic = { path = "third_party/supermimic", editable = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+src = ["src", "tests"]
+line-length = 100
