@@ -72,8 +72,11 @@
   - **Gate A / Gate B 准入门槛**：只有当世界模型损失 `Loss/state`、真实平均存活长度 `ep_len` 和无偏采样回报 `uniform_ret` 同时达标时，才允许课程进度 $u \in [0, 1]$ 平滑前进；
   - **闭环阻尼回补**：一旦检测到梯度尖峰冷却期或 `Loss/state` 反弹超过历史最低值的 `1.25×`，立即冻结课程推进，并根据振荡幅度自动回补动作探索噪声 `cushion`，为世界模型补齐该区域的真实物理样本。
 
-### 坑 6：`mjlab.TYRO_FLAGS` 导致的 CLI 子命令失效与插件重复加载类身份不一致
+### 坑 6：`mjlab.TYRO_FLAGS` 导致的 CLI 子命令失效、元组字面量语法与插件类幂等问题
 - **现象**：
-  1. `mjlab.TYRO_FLAGS` 默认开启了 `tyro.conf.AvoidSubcommands` 和 `FlagConversionOff`：前者会导致带默认值的 `Union[ActorCfgA, ActorCfgB]` 子命令被静默折叠成默认类，外部自定义 Actor 的超参无法从命令行传入；后者要求布尔开关必须显式传 `True/False`；
+  1. `mjlab.TYRO_FLAGS` 默认开启了 `tyro.conf.AvoidSubcommands`、`FlagConversionOff` 和 `UsePythonSyntaxForLiteralCollections`：
+     - `AvoidSubcommands` 会导致带默认值的 `Union[ActorCfgA, ActorCfgB]` 子命令被静默折叠成默认类，外部自定义 Actor 的超参无法从命令行传入；
+     - `FlagConversionOff` 要求布尔开关必须显式传 `True` / `False`（如 `--runner.curriculum.enabled True`）；
+     - `UsePythonSyntaxForLiteralCollections` 要求 `tuple` / `list` 类型参数使用 Python 字面量字符串传入（如 `--runner.critic-hidden-dims "(512, 256)"`，而非空格分隔的 `512 256`）；
   2. 动态按文件路径加载插件时，若未缓存模块对象，训练与测试多次调用 `load_actor_plugin` 会生成两个同名但内存身份不同的类对象。
 - **解法**：在 `cli/train.py` 调用 `tyro.cli` 之前预解析 `--actor-plugin` 与 `--actor-type`，直接将具体 `BaseActorCfg` 子类绑定到动态生成的 `TrainArgs.actor` 字段；并在 `actors/registry.py` 中基于绝对路径哈希将动态模块缓存至 `sys.modules` 保证幂等性。
