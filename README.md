@@ -31,7 +31,7 @@ smpl-supermimic/
 │   └── cli/                           # Train & eval CLI modules
 ├── docs/
 │   ├── TECHNICAL_CHOICES_AND_PITFALLS.md  # Architecture choices & engineering pitfalls
-│   └── EXPERIMENT_LOG.md                  # H200 throughput, 0->5k curves & 100k+ ablations
+│   └── EXPERIMENT_LOG.md                  # 4 controlled 70k runs (ResMLP vs FSQ × physics)
 ├── scripts/
 │   ├── train.py                       # Training entrypoint
 │   ├── eval.py                        # AMASS-138 evaluation entrypoint
@@ -42,7 +42,7 @@ smpl-supermimic/
 ## Documentation
 
 - **[`docs/TECHNICAL_CHOICES_AND_PITFALLS.md`](docs/TECHNICAL_CHOICES_AND_PITFALLS.md)**: Detailed rationale behind MaxCoord + 32-step differentiable world-model BPTT, 3-hinge SMPL analytic IK disambiguation, world-frame PHC rewards, CUDA-graph invariants, decoupled `CapturableMuon + Adam` spike guards, and metric-gated curriculum.
-- **[`docs/EXPERIMENT_LOG.md`](docs/EXPERIMENT_LOG.md)**: Single-H200 throughput profile (~30.4k SPS), 11-minute 0→5k convergence benchmarks comparing built-in `fsq_ae (64×9)` vs external plugin `custom_res_mlp`, and full-scale 100k+ AMASS-138 ablation tables (`99.28%` success / `<50 mm` Global MPJPE).
+- **[`docs/EXPERIMENT_LOG.md`](docs/EXPERIMENT_LOG.md)**: Four controlled 70k-iteration AMASS-138 benchmarks (`custom_res_mlp` vs `fsq_ae (64×9)` under pre-alignment baseline and ProtoMotions-aligned `MuJoCo-Warp` physics, reaching up to `99.28%` PHC success and `43.1 mm` / `38.4 mm succ` Global MPJPE).
 
 ## Quick Start
 
