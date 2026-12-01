@@ -1,0 +1,6 @@
+[submodule "third_party/supermimic"]
+	path = third_party/supermimic
+	url = https://github.com/HybridRobotics/supermimic.git
+[submodule "third_party/mjlab_research"]
+	path = third_party/mjlab_research
+	url = https://github.com/HybridRobotics/mjlab_research.git
