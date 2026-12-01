@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import mjlab
@@ -167,3 +169,11 @@ def test_cosine_lr_and_curriculum() -> None:
     st_end = ctrl.observe(s, wm_loss=0.0038, ep_len=175.0, uniform_ret=0.72, spike_skipped=0.0)
   assert st_end.progress == pytest.approx(1.0)
   assert st_end.pos_sharp_coef == pytest.approx(cfg.pos_sharp_final)
+
+
+def test_isolated_subpackage_imports() -> None:
+  for mod in ("smpl_mimic.sim.smpl_robot", "smpl_mimic.wm"):
+    subprocess.run(
+      [sys.executable, "-c", f"import {mod}"],
+      check=True,
+    )

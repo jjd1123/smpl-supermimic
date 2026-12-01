@@ -15,8 +15,6 @@ from supermimic.representations import StateRepresentation
 from supermimic.tasks.task_spec import TaskSpec
 from tensordict import TensorDict
 
-from smpl_mimic.engine.optim import build_capturable_optimizers
-
 
 class SMPLWorldModelEnv(MultiTaskWorldModelEnv):
   """MultiTaskWorldModelEnv adding optional 3D anchor drift soft termination."""
@@ -89,6 +87,8 @@ class SMPLWorldModelLearner(WorldModelLearner):
     cfg: WorldModelLearnerCfg,
     device: str = "cpu",
   ) -> None:
+    from smpl_mimic.engine.optim import build_capturable_optimizers
+
     super().__init__(dynamics, representation, cfg, device=device)
     self.wm_lr = torch.tensor(float(cfg.lr), device=device, dtype=torch.float32)
     adam, muon, _ = build_capturable_optimizers([dynamics], self.wm_lr, device=device)
