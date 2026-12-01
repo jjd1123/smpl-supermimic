@@ -1,126 +1,204 @@
-# SMPL-SuperMimic 实验记录与基准评测报告
+# SMPL-SuperMimic 实验记录（四组 70k 受控对照实验）
 
-本文档记录了独立仓库 `smpl-supermimic`（`smpl_mimic`）在单卡 **NVIDIA H200 (143.7 GiB)** 上的实测训练吞吐、从零启动（0 → 5,000 iters，约 11 分钟）快速收敛对比实验（内置离散瓶颈 `fsq_ae` vs 外部自定义残差插件 `custom_res_mlp`）、以及在全量 11,313 条 AMASS 训练集上长程收敛（100k～150k iters）的完整消融演进数据。
-
----
-
-## 一、实验环境与评测协议
-
-### 1. 硬件与软件栈
-- **硬件**：单张 NVIDIA H200 GPU（`CUDA_VISIBLE_DEVICES=1`，训练显存占用约 `9 ~ 16 GiB`）
-- **仿真与学习栈**：Python `3.13.18`、`torch 2.14.1+cu126`、`mujoco-warp 4.0.1`、`warp-lang 1.17.0`
-- **并行规模**：`4096` 并行 SMPL 环境，物理步长 `120 Hz`（控制步长 `30 Hz`），每轮采集 `1` 步（`4,096` env steps/iter），世界模型 8 步窗口监督更新 + 策略 32 步可微想象 BPTT 更新
-- **数据集**：
-  - 训练集：`data/amass_smpl/mjlab_train_11313`（**11,313 条** AMASS 全身动作序列）
-  - 测试集：`data/amass_smpl/mjlab_test`（**138 条** AMASS 未见测试序列，标准 PHC 测试集划分）
-
-### 2. 闭环评测指标（`scripts/eval.py`）
-全部测试指标均在真实 `MuJoCo-Warp` 物理闭环（非世界模型想象）中对 138 条测试动作从头到尾无重置跟踪测得：
-- **PHC Success (%)**：严格遵循 PHC 标准——整条动作全程任意时刻 **24 个刚体世界系三维位置最大偏差 $\le 0.5\text{ m}$** 且走完序列计为成功（最严苛核心指标）。
-- **Anchor Success (%)**：环境锚点容差标准（根水平偏差 $< 1.0\text{ m}$、高度偏差 $< 0.25\text{ m}$、重力投影偏角 $\arccos < 0.8$）。
-- **Global MPJPE (`G-MPJPE`, mm)**：世界坐标系下全部 24 个刚体平均位置误差（同时反映局部姿态误差与水平面全局漂移）。
-- **Local MPJPE (`L-MPJPE`, mm)**：扣除当前帧骨盆平移与旋转后，根系局部 24 刚体平均姿态误差。
-- **Root XY (mm)**：骨盆水平面全局位置漂移均值。
+本文档记录 `smpl-supermimic` 在全量 **11,313 条 AMASS 训练集**（`mjlab_train_11313`）上进行的 **四组 70k 步严格受控对照实验**（2×2 因子设计：**Actor 架构** `custom_res_mlp` vs `fsq_ae 64×9` × **仿真物理参数** `对齐前基线` vs `ProtoMotions 对齐`）。所有其余早期探索性实验已从本记录中移除。
 
 ---
 
-## 二、独立仓库实测实验：11 分钟从零收敛对比（0 → 5k iters）
+## 一、实验配置与评测协议
 
-为验证独立仓库的开箱吞吐、数值稳定性与可插拔 Actor 接口，我们在同一张 H200 上控制全部世界模型、奖励与优化器超参完全一致，从随机初始化分别运行了两组 **5,000 iters（`20,443,136` 真实仿真步）** 实验，并每 `1,000` 轮保存 EMA 快照在 AMASS-138 上做闭环评测：
+### 1. 硬件、软件与公共训练超参
+- **硬件**：单张 NVIDIA H200 GPU（`CUDA_VISIBLE_DEVICES=1`，显存占用约 `9 ~ 16 GiB`）
+- **软件栈**：Python `3.13.18`、`torch 2.14.1+cu126`、`mujoco-warp 4.0.1`、`warp-lang 1.17.0`
+- **并行与更新节奏**：`4096` 并行 24 刚体 / 69 DoF SMPL 环境，`120 Hz` 物理步长 / `30 Hz` 控制步长（`decimation=4`），每轮采集 `1` 步（`4,096` env steps/iter），总训练步数 `70,000 iters`（约 `286.7 M` 真实仿真步），每 `10,000` 轮保存 EMA 快照并保留 `actor_ema_best.pt`。
+- **公共世界模型与 Goal 表示**：
+  - `goal_mode = maxcoord_3d`（2880 维未来 8 帧 `[0, 1, 2, 4, 7, 12, 18, 25]` 3D 刚体目标）
+  - `include_rel_pos = True`、`actor_obs = rep_state`（364 维）、`history_length = 1`
+  - `Dynamics`: `[2048, 2048, 2048]`，`Critic`: `[512, 256]`，8 步 WM 监督 + 32 步想象 BPTT
+  - `ema_decay = 0.996`、`spike_abs_thresh = 25.0`、`spike_rel_thresh = 15.0`
+- **公共门控课程超参（`TrackerCurriculumController`）**：
+  - `warmup_end_frac = 0.14`、`tighten_end_frac = 0.78`、`max_progress_rate_per_ksteps = 0.035`
+  - 噪声：`0.10 -> 0.012`；`action_rate`: `0.10 -> 0.02`
+  - 位置核：`pos_sharp 100.0 -> 400.0`、`pos_wide 10.0 -> 50.0`、`pos_anchor_weight 0.05 -> 0.0`
+  - 旋转核：`rot_sharp 10.0 -> 26.0`、`rot_wide 1.0 -> 2.8`
+  - 学习率：`actor_lr 2e-4 -> 3e-5 -> 1e-5`、`wm_lr 2e-4 -> 4e-5 -> 1.5e-5`、`critic_lr 2e-4 -> 6e-5 -> 3e-5`
+- **对比 Actor 架构**：
+  - **`custom_res_mlp`**（`scripts/custom_actor_example.py`）：连续残差 MLP，`hidden_dim=1024, num_blocks=4`，无瓶颈，中间二维残差矩阵路由 `CapturableMuon`。
+  - **`fsq_ae (64×9)`**（内置默认）：`Encoder[2048, 1024, 512, 256] -> FSQ(64×9) -> Decoder[256, 512, 1024, 2048]`，`latent_bc_weight=0.1`。
 
-- **实验 A（`bench-fsq64x9-5k`）**：内置默认 GPC 风格离散瓶颈自编码器 `fsq_ae`（`Encoder[2048,1024,512,256] -> FSQ(64×9) -> Decoder[256,512,1024,2048]`）
-  ```bash
-  CUDA_VISIBLE_DEVICES=1 WANDB_MODE=offline MUJOCO_GL=egl .venv/bin/python scripts/train.py \
-    --runner.run-name bench-fsq64x9-5k \
-    --runner.max-iterations 5000 --runner.save-interval 1000 --runner.snapshot-interval 1000 \
-    --actor.bottleneck fsq --actor.latent-dim 64 --actor.num-fsq-levels 9
-  ```
-- **实验 B（`bench-custom-resmlp-5k`）**：零修改核心库，通过 `--actor-plugin` 挂载外部自定义残差网络插件 `scripts/custom_actor_example.py`（`custom_res_mlp`，`hidden_dim=1024, num_blocks=4`，连续无瓶颈，内部 2D 残差权重路由至 `CapturableMuon`）
+### 2. 两组物理与求解器配置差异（对齐前 vs ProtoMotions 对齐）
+
+| 参数项 | 实验 1 & 2（对齐前基线） | 实验 3 & 4（ProtoMotions 对齐） | 对齐说明 |
+| :--- | :---: | :---: | :--- |
+| `integrator / solver / cone` | `implicitfast / newton / pyramidal` | `implicitfast / newton / pyramidal` | 与 ProtoMotions Newton 保持一致 |
+| `timestep / decimation` | `1/120 s` / `4`（30 Hz） | `1/120 s` / `4`（30 Hz） | 与 AMASS 打包帧率一致 |
+| `impratio` | `1.0`（默认） | **`10.0`** | 提升法向/切向接触约束精度 |
+| `ccd_iterations` | `50`（默认） | **`500`** | 提升连续碰撞检测迭代上限 |
+| `nconmax / njmax` | `256 / 512` | **`300 / 512`** | 放宽接触缓冲区避免约束截断 |
+| `geom.margin / geom.gap` | `0.001 / 0.0`（XML 默认） | **`0.01 / 0.01`** | 与 ProtoMotions 接触容差一致 |
+| `QuietSimulationCfg` | 开启（静默迭代溢出警告） | **移除（暴露真实求解器状态）** | `4096` env 实测 0 溢出警告 |
+| 阻尼配置 (`viscous_damping`) | `damping=0, viscous_damping=kd` | `damping=0, viscous_damping=kd` | 规避 `mujoco-warp 4.0.1` 饱和清零导数导致的第 1 步 `NaN` |
+| 关节限位 / 自碰撞 | `±180°` / 禁用自碰撞 | `±180°` / 禁用自碰撞 | 适配 Z-up 三铰链欧拉角与 PHC 惯例 |
+
+### 3. AMASS-138 闭环评测协议（`scripts/eval.py`）
+在真实 `MuJoCo-Warp` 闭环中对未见测试集 `data/amass_smpl/mjlab_test`（**138 条动作**）从头到尾无重置跟踪：
+- **PHC Success (%)**：整条动作全程任意时刻 24 刚体世界系三维位置最大偏差 $\le 0.5\text{ m}$ 且完整跑完。
+- **Anchor Success (%)**：根水平偏差 $< 1.0\text{ m}$、高度偏差 $< 0.25\text{ m}$、重力投影偏角 $\arccos < 0.8$。
+- **G-MPJPE / L-MPJPE / Root XY (mm)**：全动作世界系平均位置误差 / 扣除骨盆平移旋转后的局部姿态误差 / 骨盆水平漂移。
+
+---
+
+## 二、四组 70k 实验总览对比
+
+| 编号 | 实验名称 (`run_name`) | Actor 架构 | 物理配置 | 状态 | 稳态吞吐 (SPS) | 墙钟总耗时 | PHC Peak / Final (%) | Final `G-MPJPE` (all/succ, mm) | Final `L-MPJPE` (all/succ, mm) | Final `Root XY` (mm) |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1** | `long-custom-resmlp-3dgoal-70k` | `custom_res_mlp` | 对齐前基线 | **已完成** | `25,437` | `03:14:10` | `95.65%` (`best`) / `94.20%` (`70k`) | **`43.1 / 40.0`** | **`28.9 / 27.1`** | **`24.8`** |
+| **2** | `long-fsq64x9-3dgoal-70k` | `fsq_ae (64×9)` | 对齐前基线 | **已完成** | `25,492` | `03:08:17` | **`99.28%`** (`40k`) / **`97.10%`** (`70k`) | `50.6 / 48.9` | `38.7 / 37.4` | `26.5` |
+| **3** | `long-custom-resmlp-3dgoal-proto-70k` | `custom_res_mlp` | ProtoMotions 对齐 | **进行中 / 待回填** | `—` | `—` | `—` | `—` | `—` | `—` |
+| **4** | `long-fsq64x9-3dgoal-proto-70k` | `fsq_ae (64×9)` | ProtoMotions 对齐 | **排队中 / 待回填** | `—` | `—` | `—` | `—` | `—` | `—` |
+
+---
+
+## 三、各组实验详细记录
+
+### 实验 1：`long-custom-resmlp-3dgoal-70k`（对齐前基线 + `custom_res_mlp`）
+- **产物目录**：`results/runs/long-custom-resmlp-3dgoal-70k/2026-11-30_22-03-56`
+- **评测文件**：`results/bench/eval_long_resmlp_3dgoal_70k.json`
+- **训练日志**：`results/bench/long-custom-resmlp-3dgoal-70k.log`（总墙钟 `03:14:10`，稳态中位吞吐 `25,437 steps/s`，70k 全程 `spike_skipped` 触发仅 `2` 次）
+- **启动命令**：
   ```bash
   CUDA_VISIBLE_DEVICES=1 WANDB_MODE=offline MUJOCO_GL=egl .venv/bin/python scripts/train.py \
     --actor-plugin scripts/custom_actor_example.py --actor-type custom_res_mlp \
     --actor.hidden-dim 1024 --actor.num-blocks 4 \
-    --runner.run-name bench-custom-resmlp-5k \
-    --runner.max-iterations 5000 --runner.save-interval 1000 --runner.snapshot-interval 1000
+    --runner.run-name long-custom-resmlp-3dgoal-70k \
+    --runner.max-iterations 70000 --runner.save-interval 5000 --runner.snapshot-interval 10000 \
+    --runner.goal-mode maxcoord_3d --runner.ema-decay 0.996 --runner.critic-hidden-dims "(512, 256)" \
+    --runner.curriculum.enabled True --runner.curriculum.warmup-end-frac 0.14 --runner.curriculum.tighten-end-frac 0.78 \
+    --runner.curriculum.max-progress-rate-per-ksteps 0.035 --runner.curriculum.noise-init 0.10 --runner.curriculum.noise-final 0.012 \
+    --runner.curriculum.pos-sharp-init 100.0 --runner.curriculum.pos-sharp-final 400.0 \
+    --runner.curriculum.pos-wide-init 10.0 --runner.curriculum.pos-wide-final 50.0 \
+    --runner.curriculum.rot-sharp-init 10.0 --runner.curriculum.rot-sharp-final 26.0 \
+    --runner.curriculum.rot-wide-init 1.0 --runner.curriculum.rot-wide-final 2.8 \
+    --runner.curriculum.actor-lr-mid 3e-5 --runner.curriculum.actor-lr-final 1e-5 \
+    --runner.curriculum.wm-lr-init 2e-4 --runner.curriculum.wm-lr-mid 4e-5 --runner.curriculum.wm-lr-final 1.5e-5
   ```
+- **训练期关键指标演进**：
 
-### 1. 单卡 H200 计算吞吐与耗时拆解（稳态每 10 轮均值）
+  | 步数 | 墙钟耗时 | `Curriculum/progress` | `Curriculum/pos_sharp` | `Loss/state` | `Policy/reward` | `Mean ep_len` | `error_body_pos (m)` |
+  | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+  | `10k` | `00:27:35` | `0.0000` | `100.0` | `0.0096` | `2.7001` | `251.75` | `0.1128` |
+  | `20k` | `00:55:15` | `0.0000` | `100.0` | `0.0087` | `2.7142` | `271.47` | `0.0862` |
+  | `30k` | `01:26:00` | `0.3154` | `167.8` | `0.0065` | `2.6946` | `237.84` | `0.1273` |
+  | `40k` | `01:53:30` | `0.6646` | `324.2` | `0.0045` | `2.6827` | `255.12` | `0.1049` |
+  | `50k` | `02:20:23` | `0.9742` | `399.5` | `0.0040` | `2.8041` | `298.59` | `0.0314` |
+  | `60k` | `02:47:24` | `1.0000` | `400.0` | `0.0035` | `2.8143` | `300.00` | `0.0308` |
+  | `70k` | `03:14:10` | `1.0000` | `400.0` | `0.0034` | `2.8242` | `300.00` | `0.0266` |
 
-| 实验名称 | Actor 类型 | 稳态总吞吐 (SPS) | 仿真采集耗时 | WM 更新耗时 | Policy 32步 BPTT 耗时 | 每 10 轮总耗时 | 5k 轮总墙钟时间（含编译） | 尖峰跳过次数 (`spike_skipped`) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `bench-fsq64x9-5k` | `fsq_ae (64×9)` | **30,454** | `0.429 s` | `0.333 s` | `0.583 s` | `1.34 s` | `13m 52s`（纯训练 `~11.1m`） | `0` |
-| `bench-custom-resmlp-5k` | `custom_res_mlp` | **30,365** | `0.411 s` | `0.332 s` | `0.606 s` | `1.35 s` | `12m 01s`（纯训练 `~11.2m`） | `0` |
+- **AMASS-138 闭环评测曲线**：
 
-> 注：第 1 轮因 `torch.compile` 与 CUDA Graph 录制耗时约 `30s ~ 140s`（离散 STE 图编译略慢于纯残差 MLP），一旦进入第 2 轮起全程稳定在 **30,300+ steps/s**，且 5,000 轮内梯度范数 EMA 平稳在 `0.6 ~ 1.8`，零异常爆炸。
-
-### 2. 训练内状态指标演进（0 → 5k iters）
-
-| 迭代步 (`iter`) | 累计仿真步 | `fsq_ae` WM `Loss/state` | `fsq_ae` 存活长度 `ep_len` | `fsq_ae` 训练码本困惑度 | `custom_res_mlp` WM `Loss/state` | `custom_res_mlp` 存活长度 `ep_len` |
-| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `10` (`1/500`) | `0.045 M` | `3.8743` | `7.30` | `4.58 / 9` | `7.4073` | `7.63` |
-| `1,000` (`100/500`) | `4.10 M` | `0.0107` | `208.11` | `5.67 / 9` | `0.0211` | `236.00` |
-| `2,000` (`200/500`) | `8.20 M` | `0.0108` | `190.88` | `6.56 / 9` | `0.0118` | `215.45` |
-| `3,000` (`300/500`) | `12.29 M` | `0.0111` | `161.43` | `7.07 / 9` | `0.0107` | `226.49` |
-| `4,000` (`400/500`) | `16.39 M` | `0.0103` | `165.90` | `7.22 / 9` | `0.0103` | `228.28` |
-| `5,000` (`499/500`) | `20.44 M` | **`0.0095`** | `177.25` | **`7.25 / 9`** | **`0.0100`** | `203.95` |
-
-> 现象解读：`1k -> 3k` 期间 `ep_len` 略有回落并非退化，而是 `ReturnSampler` 在简单站立/步行学会后，自动将环境重置概率集中到了翻滚、转身、跳跃等高难度片段（`sampling_entropy` 从 `0.93` 降至 `0.83 ~ 0.87`）。
-
-### 3. AMASS-138 测试集闭环收敛曲线（每 1k 步快照实测）
-
-| 模型 / 插件 | 迭代步 | 墙钟纯训练时间 | PHC Success (%) | Anchor Success (%) | G-MPJPE (all / succ, mm) | L-MPJPE (all / succ, mm) | Root XY (mm) | Eval FSQ Perplexity |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **实验 A：`fsq_ae (64×9)`** | `1k` | `~2.2 min` | `43.48%` (60/138) | `81.88%` | `200.8 / 153.1` | `137.5 / 113.2` | `118.4` | `4.97` |
-| 内置离散瓶颈 Actor | `2k` | `~4.5 min` | `75.36%` (104/138) | `84.78%` | `149.8 / 123.5` | `102.6 / 88.0` | `92.5` | `5.19` |
-| （`eval_fsq64x9_5k.json`） | `3k` | `~6.7 min` | `81.88%` (113/138) | `92.75%` | `128.1 / 108.3` | `89.7 / 76.9` | `75.7` | `5.46` |
-| | `4k` | `~8.9 min` | **`85.51%`** (118/138) | **`93.48%`** | `119.6 / 103.7` | `83.1 / 72.4` | `69.7` | `5.55` |
-| | `5k` | `~11.1 min` | `84.78%` (117/138) | `92.75%` | **`116.5 / 99.5`** | **`81.3 / 70.4`** | **`67.1`** | `5.54` |
-| **实验 B：`custom_res_mlp`** | `1k` | `~2.2 min` | `40.58%` (56/138) | `84.06%` | `202.5 / 154.8` | `136.3 / 106.7` | `128.1` | — |
-| 外部自定义残差插件 | `2k` | `~4.5 min` | `73.19%` (101/138) | `79.71%` | `151.6 / 119.4` | `101.1 / 81.9` | `94.4` | — |
-| （`eval_custom_resmlp_5k.json`） | `3k` | `~6.7 min` | `82.61%` (114/138) | `96.38%` | `124.2 / 103.8` | `85.0 / 72.4` | `74.2` | — |
-| | `4k` | `~8.9 min` | `86.23%` (119/138) | `94.20%` | `105.2 / 91.9` | `71.2 / 62.8` | `62.2` | — |
-| | `5k` | `~11.2 min` | **`89.13%` (123/138)** | **`98.55%`** | **`98.8 / 86.0`** | **`66.5 / 58.9`** | **`56.1`** | — |
-
-**对比结论**：
-1. **极速冷启动能力**：无论内置离散瓶颈网络还是外部自定义网络，从零随机初始化仅需 **~4.5 分钟（2k 轮）即可达到 ~75% 成功率**，**~11 分钟（5k 轮）达到 85%～89% PHC 成功率**（Anchor 成功率高达 `98.55%`）。
-2. **连续网络 vs 离散 FSQ 瓶颈的早期权衡**：前 2k 轮主要由世界模型精度主导，两者曲线几乎重合；`3k -> 5k` 阶段，无瓶颈的连续残差 MLP（`custom_res_mlp`）因不受 STE 量化舍入噪声限制，误差下降更快（5k 时 `G-MPJPE 98.8 mm` vs `116.5 mm`）；而 `fsq_ae` 在略微牺牲早期收敛斜率的同时，成功建立起高利用率（训练困惑度 `7.25/9`）的离散动作潜空间，供下游高层策略/规划器调用。
-3. **插件闭环验证**：评测实验 B 时未传 `--actor-plugin` 参数，`scripts/eval.py` 直接根据实验目录 `meta.json` 自动动态加载 `scripts/custom_actor_example.py` 并精确重建了 4 层残差结构。
+  | Checkpoint | PHC Success (%) | Anchor Success (%) | G-MPJPE (all / succ, mm) | L-MPJPE (all / succ, mm) | Root XY (all / succ, mm) | Reanchor MPJPE (mm) |
+  | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+  | `10k` (`actor_ema_010k.pt`) | `94.20%` (130/138) | `97.83%` | `68.0 / 63.5` | `47.7 / 44.3` | `36.4 / 34.6` | `60.9` |
+  | `20k` (`actor_ema_020k.pt`) | `92.75%` (128/138) | `96.38%` | `61.2 / 56.0` | `42.1 / 39.2` | `33.8 / 31.1` | `55.3` |
+  | `30k` (`actor_ema_030k.pt`) | `92.75%` (128/138) | `97.83%` | `56.5 / 50.6` | `38.2 / 34.9` | `31.6 / 28.4` | `51.4` |
+  | `40k` (`actor_ema_040k.pt`) | `94.20%` (130/138) | `98.55%` | `47.2 / 43.6` | `31.8 / 29.6` | `27.5 / 25.5` | `42.7` |
+  | `50k` (`actor_ema_050k.pt`) | `94.93%` (131/138) | `97.83%` | `43.8 / 41.2` | `29.2 / 27.8` | `25.4 / 23.9` | `39.4` |
+  | `60k` (`actor_ema_060k.pt`) | `94.20%` (130/138) | `97.10%` | `43.4 / 39.9` | `29.3 / 27.2` | `25.2 / 23.2` | `39.1` |
+  | **`70k` (`actor_ema.pt`)** | `94.20%` (130/138) | `97.10%` | **`43.1 / 40.0`** | **`28.9 / 27.1`** | **`24.8 / 23.0`** | **`38.8`** |
+  | **`best` (`actor_ema_best.pt`)** | **`95.65%` (132/138)** | `97.10%` | `43.7 / 41.3` | `29.6 / 28.1` | `25.2 / 24.0` | `39.2` |
 
 ---
 
-## 三、全量长程训练消融演进（100k～150k iters）与独立仓库复现验证
+### 实验 2：`long-fsq64x9-3dgoal-70k`（对齐前基线 + `fsq_ae 64×9`）
+- **产物目录**：`results/runs/long-fsq64x9-3dgoal-70k/2026-12-01_01-22-24`
+- **评测文件**：`results/bench/eval_long_fsq64x9_3dgoal_70k.json`
+- **训练日志**：`results/bench/long-fsq64x9-3dgoal-70k.log`（总墙钟 `03:08:17`，稳态中位吞吐 `25,492 steps/s`，70k 全程 `spike_skipped` 触发仅 `1` 次）
+- **启动命令**：
+  ```bash
+  CUDA_VISIBLE_DEVICES=1 WANDB_MODE=offline MUJOCO_GL=egl .venv/bin/python scripts/train.py \
+    --actor-type fsq_ae --actor.bottleneck fsq --actor.latent-dim 64 --actor.num-fsq-levels 9 \
+    --runner.run-name long-fsq64x9-3dgoal-70k \
+    --runner.max-iterations 70000 --runner.save-interval 5000 --runner.snapshot-interval 10000 \
+    --runner.goal-mode maxcoord_3d --runner.ema-decay 0.996 --runner.critic-hidden-dims "(512, 256)" \
+    --runner.curriculum.enabled True --runner.curriculum.warmup-end-frac 0.14 --runner.curriculum.tighten-end-frac 0.78 \
+    --runner.curriculum.max-progress-rate-per-ksteps 0.035 --runner.curriculum.noise-init 0.10 --runner.curriculum.noise-final 0.012 \
+    --runner.curriculum.pos-sharp-init 100.0 --runner.curriculum.pos-sharp-final 400.0 \
+    --runner.curriculum.pos-wide-init 10.0 --runner.curriculum.pos-wide-final 50.0 \
+    --runner.curriculum.rot-sharp-init 10.0 --runner.curriculum.rot-sharp-final 26.0 \
+    --runner.curriculum.rot-wide-init 1.0 --runner.curriculum.rot-wide-final 2.8 \
+    --runner.curriculum.actor-lr-mid 3e-5 --runner.curriculum.actor-lr-final 1e-5 \
+    --runner.curriculum.wm-lr-init 2e-4 --runner.curriculum.wm-lr-mid 4e-5 --runner.curriculum.wm-lr-final 1.5e-5
+  ```
+- **训练期关键指标演进**：
 
-### 1. 独立仓库对全量收敛权重的直接闭环复现（`eval_full_3dgoal.json`）
-使用本仓库 `scripts/eval.py` 直接加载全量长程训练收敛的 `maxcoord_3d` 权重并在 AMASS-138 上实测闭环表现：
+  | 步数 | 墙钟耗时 | `FSQ/perplexity` (训练 4096 env) | `Curriculum/progress` | `Loss/state` | `Policy/reward` | `Mean ep_len` | `error_body_pos (m)` |
+  | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+  | `10k` | `00:27:33` | `8.139` | `0.0000` | `0.0100` | `2.4976` | `248.29` | `0.1089` |
+  | `20k` | `00:54:22` | `8.255` | `0.0000` | `0.0081` | `2.6366` | `258.56` | `0.1094` |
+  | `30k` | `01:21:13` | `8.378` | `0.3178` | `0.0071` | `2.5818` | `229.31` | `0.1464` |
+  | `40k` | `01:48:04` | `8.438` | `0.6678` | `0.0048` | `2.5421` | `218.97` | `0.1713` |
+  | `50k` | `02:14:43` | `8.362` | `0.9742` | `0.0042` | `2.6492` | `222.20` | `0.1451` |
+  | `60k` | `02:41:30` | `8.385` | `1.0000` | `0.0038` | `2.6538` | `212.36` | `0.1486` |
+  | `70k` | `03:08:17` | **`8.404`** | `1.0000` | `0.0034` | `2.6558` | `239.74` | `0.1305` |
 
-| 评测标签 | 配置概要 | PHC Success (%) | Anchor Success (%) | G-MPJPE (all / succ, mm) | L-MPJPE (all / succ, mm) | Root XY (mm) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `full_3dgoal_60k` | `fsq_ae (64×9)` + `maxcoord_3d` + 门控课程 (60k) | **`98.55%` (136/138)** | **`100.0%`** | `50.9 / 49.4` | `38.2 / 37.1` | `26.9` |
-| `full_3dgoal_polish_20k` | 上述模型 + 20k 低噪精修 (`actor_ema.pt`) | **`97.83%` (135/138)** | **`100.0%`** | `50.2 / 47.5` | `37.1 / 35.2` | `26.7` |
-| `full_3dgoal_polish_best` | 上述模型最优快照 (`actor_ema_best.pt`) | `95.65%` (132/138) | **`100.0%`** | **`49.1 / 46.0`** | **`36.5 / 34.2`** | **`26.4`** |
+- **AMASS-138 闭环评测曲线**：
+  > 注：该组 `eval.py` 当时使用 `num_envs=46` 且未过滤已结束停滞帧，因此 JSON 中 `FSQ/perplexity` 报告为 `6.29 ~ 6.45`；在 AMASS-138 全部 **30,834 个活跃帧**合并重算后，`70k` 模型真实测试集困惑度为 **`7.58 / 9.0`**（此后在实验 3/4 评测前已修复 `amass_eval.py` 为活跃帧合并统计）。
 
-### 2. 从初版基线到 `<50 mm` 的完整技术演进消融表（AMASS-138）
-
-下表汇总了开发过程中各关键技术选择对最终指标的定量贡献（与 `docs/TECHNICAL_CHOICES_AND_PITFALLS.md` 中的各个技术决策一一对应）：
-
-| 阶段 / 实验名称 | 关键技术改动 | Bottleneck | Goal 模式 | 训练步数 | PHC Success (%) | G-MPJPE (mm) | L-MPJPE (mm) | Root XY (mm) | 核心发现 |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `bm_3417` | 原始根系重锚定 `tracking` 奖励 | `tanh (32)` | `joint_window` | `3.4k` | `52.17%` | `178.2` | `41.3` | `163.2` | 局部姿态准，但根水平漂移无惩罚 |
-| `v0_57k` | **切换世界系 PHC 奖励 + `include_rel_pos`** | `tanh (32)` | `joint_window` | `57k` | `94.93%` | `63.1` | `43.7` | `36.8` | 根漂移立降 `77%`，成功率跃升 `+42.8%` |
-| `stage1-fsq40x9` | 引入离散瓶颈 `FSQ (40×9)` | `fsq (40×9)` | `joint_window` | `100k` | `92.75%` | `70.1` | `49.9` | `37.6` | 离散化可行，但 40 维容量略受限 |
-| `stage1-fsq64x9` | **扩容 `64×9` + 余弦 LR + EMA + 尖峰卫士** | `fsq (64×9)` | `joint_window` | `100k` | `97.10%` | `66.8` | `48.1` | `35.2` | 追平并超越连续基线成功率 |
-| `fsq64x9-curriculum` | **启用 `TrackerCurriculumController` 门控课程** | `fsq (64×9)` | `joint_window` | `150k` | **`99.28%`** (137/138) | `56.6` | `41.0` | `29.1` | 核锐化至 `350` 且无 WM 崩溃，`G-MPJPE -10.2mm` |
-| `fsq64x9-polish3` | 在 `joint_window` 上继续多轮精修 | `fsq (64×9)` | `joint_window` | `+40k` | **`99.28%`** (137/138) | `53.1` | `38.5` | `27.4` | 触及欧拉角关节目标的 FK 精度天花板 |
-| `fsq64x9-3dgoal` | **切换 `maxcoord_3d` (2880-D 3D 刚体目标)** | `fsq (64×9)` | `maxcoord_3d` | `60k / best` | **`99.28%` / `98.55%`** | `51.2 / 50.4` | `38.4 / 37.4` | `27.0 / 26.8` | 消除输入输出几何空间错位，60k 即超越前序 190k |
-| `fsq64x9-3dgoal-polish` | **`maxcoord_3d` + 20k 精修** | `fsq (64×9)` | `maxcoord_3d` | `+20k` | **`98.55%`** / `95.65%` | **`49.7` / `48.7`** | **`36.8` / `36.4`** | **`26.3` / `26.2`** | **全面突破 `<50 mm` Global / `<37 mm` Local** |
-
-> 参考对比：公开文献 PULSE / PHC 在 AMASS 测试集上的典型单策略报告指标约为 `Success ~97.1%`、`G-MPJPE ~47.5 mm`、`L-MPJPE ~40.0 mm`。`smpl_mimic` 在保留 `64×9` 离散 FSQ 技能瓶颈的前提下，单卡数小时训练即可达到同级甚至更优的全身跟踪精度与成功率。
+  | Checkpoint | PHC Success (%) | Anchor Success (%) | G-MPJPE (all / succ, mm) | L-MPJPE (all / succ, mm) | Root XY (all / succ, mm) | Reanchor MPJPE (mm) | Eval Perplexity (旧口径) |
+  | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+  | `10k` (`actor_ema_010k.pt`) | `97.83%` (135/138) | `99.28%` | `79.9 / 77.6` | `61.9 / 60.3` | `38.7 / 37.4` | `73.9` | `6.285` |
+  | `20k` (`actor_ema_020k.pt`) | `96.38%` (133/138) | `98.55%` | `67.5 / 64.0` | `52.0 / 49.4` | `33.7 / 32.2` | `64.9` | `6.352` |
+  | `30k` (`actor_ema_030k.pt`) | `97.83%` (135/138) | **`100.0%`** | `61.0 / 59.6` | `46.9 / 45.8` | `30.9 / 30.5` | `59.5` | `6.403` |
+  | **`40k` (`actor_ema_040k.pt`)** | **`99.28%` (137/138)** | **`100.0%`** | `54.5 / 53.8` | `41.6 / 41.1` | `27.8 / 27.5` | `53.2` | `6.433` |
+  | `50k` (`actor_ema_050k.pt`) | `95.65%` (132/138) | `99.28%` | `50.2 / 47.2` | `38.6 / 36.3` | `26.6 / 25.0` | `49.2` | `6.434` |
+  | `60k` (`actor_ema_060k.pt`) | `95.65%` (132/138) | `98.55%` | **`49.9 / 47.3`** | **`38.0 / 36.2`** | **`26.2 / 24.6`** | **`48.6`** | `6.454` |
+  | `70k` (`actor_ema.pt`) | `97.10%` (134/138) | `99.28%` | `50.6 / 48.9` | `38.7 / 37.4` | `26.5 / 25.6` | `49.0` | `6.449`（真值 `7.58`） |
+  | `best` (`actor_ema_best.pt`) | `96.38%` (133/138) | `98.55%` | `50.4 / 48.3` | `38.5 / 36.8` | `26.7 / 25.5` | `49.0` | `6.441` |
 
 ---
 
-## 四、推荐训练配方速查
+### 实验 3：`long-custom-resmlp-3dgoal-proto-70k`（ProtoMotions 对齐物理 + `custom_res_mlp`）
+- **状态**：进行中（完成后自动评测 `10k..70k + best` 并回填本节数据）
+- **预期产物**：`results/runs/long-custom-resmlp-3dgoal-proto-70k/`、`results/bench/eval_long_resmlp_proto_70k.json`
+- **物理变更**：`impratio=10.0`、`ccd_iterations=500`、`nconmax=300`、`njmax=512`、`geom.margin=0.01`、`geom.gap=0.01`，移除 `QuietSimulationCfg`
+- **启动命令**：
+  ```bash
+  CUDA_VISIBLE_DEVICES=1 WANDB_MODE=offline MUJOCO_GL=egl .venv/bin/python scripts/train.py \
+    --actor-plugin scripts/custom_actor_example.py --actor-type custom_res_mlp \
+    --actor.hidden-dim 1024 --actor.num-blocks 4 \
+    --runner.run-name long-custom-resmlp-3dgoal-proto-70k \
+    --runner.max-iterations 70000 --runner.save-interval 5000 --runner.snapshot-interval 10000 \
+    --runner.goal-mode maxcoord_3d --runner.ema-decay 0.996 --runner.critic-hidden-dims "(512, 256)" \
+    --runner.curriculum.enabled True --runner.curriculum.warmup-end-frac 0.14 --runner.curriculum.tighten-end-frac 0.78 \
+    --runner.curriculum.max-progress-rate-per-ksteps 0.035 --runner.curriculum.noise-init 0.10 --runner.curriculum.noise-final 0.012 \
+    --runner.curriculum.pos-sharp-init 100.0 --runner.curriculum.pos-sharp-final 400.0 \
+    --runner.curriculum.pos-wide-init 10.0 --runner.curriculum.pos-wide-final 50.0 \
+    --runner.curriculum.rot-sharp-init 10.0 --runner.curriculum.rot-sharp-final 26.0 \
+    --runner.curriculum.rot-wide-init 1.0 --runner.curriculum.rot-wide-final 2.8 \
+    --runner.curriculum.actor-lr-mid 3e-5 --runner.curriculum.actor-lr-final 1e-5 \
+    --runner.curriculum.wm-lr-init 2e-4 --runner.curriculum.wm-lr-mid 4e-5 --runner.curriculum.wm-lr-final 1.5e-5
+  ```
+- **训练与评测数据**：`<!-- AUTO_EXP3_START -->待运行完成后自动回填<!-- AUTO_EXP3_END -->`
 
-1. **快速算法/结构验证（~11 分钟见效）**：
-   使用默认 `goal_mode = "joint_window"` + 固定奖励跑 `5,000` 轮（如本文第二节实验 A / B），对比 `5k` 时的 `AMASS-138` 成功率与 `G-MPJPE` 即可可靠区分不同 Actor 结构优劣。
-2. **追求最高跟踪精度与成功率（单卡 H200 约 4.5 小时）**：
-   开启 `--runner.goal-mode maxcoord_3d --runner.curriculum.enabled True --runner.max-iterations 100000`，训练完成后优先取 `actor_ema_060k.pt ~ actor_ema_best.pt` 在 `scripts/eval.py` 上筛选最优 checkpoint。
+---
+
+### 实验 4：`long-fsq64x9-3dgoal-proto-70k`（ProtoMotions 对齐物理 + `fsq_ae 64×9`）
+- **状态**：排队中（实验 3 评测完成后自动接力启动，并自动评测 `10k..70k + best` 回填本节数据）
+- **预期产物**：`results/runs/long-fsq64x9-3dgoal-proto-70k/`、`results/bench/eval_long_fsq64x9_proto_70k.json`
+- **物理变更**：与实验 3 完全一致（`impratio=10.0`、`ccd_iterations=500`、`nconmax=300`、`njmax=512`、`geom.margin=0.01`、`geom.gap=0.01`，移除 `QuietSimulationCfg`）
+- **启动命令**：
+  ```bash
+  CUDA_VISIBLE_DEVICES=1 WANDB_MODE=offline MUJOCO_GL=egl .venv/bin/python scripts/train.py \
+    --actor-type fsq_ae --actor.bottleneck fsq --actor.latent-dim 64 --actor.num-fsq-levels 9 \
+    --runner.run-name long-fsq64x9-3dgoal-proto-70k \
+    --runner.max-iterations 70000 --runner.save-interval 5000 --runner.snapshot-interval 10000 \
+    --runner.goal-mode maxcoord_3d --runner.ema-decay 0.996 --runner.critic-hidden-dims "(512, 256)" \
+    --runner.curriculum.enabled True --runner.curriculum.warmup-end-frac 0.14 --runner.curriculum.tighten-end-frac 0.78 \
+    --runner.curriculum.max-progress-rate-per-ksteps 0.035 --runner.curriculum.noise-init 0.10 --runner.curriculum.noise-final 0.012 \
+    --runner.curriculum.pos-sharp-init 100.0 --runner.curriculum.pos-sharp-final 400.0 \
+    --runner.curriculum.pos-wide-init 10.0 --runner.curriculum.pos-wide-final 50.0 \
+    --runner.curriculum.rot-sharp-init 10.0 --runner.curriculum.rot-sharp-final 26.0 \
+    --runner.curriculum.rot-wide-init 1.0 --runner.curriculum.rot-wide-final 2.8 \
+    --runner.curriculum.actor-lr-mid 3e-5 --runner.curriculum.actor-lr-final 1e-5 \
+    --runner.curriculum.wm-lr-init 2e-4 --runner.curriculum.wm-lr-mid 4e-5 --runner.curriculum.wm-lr-final 1.5e-5
+  ```
+- **训练与评测数据**：`<!-- AUTO_EXP4_START -->待运行完成后自动回填<!-- AUTO_EXP4_END -->`

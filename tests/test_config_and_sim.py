@@ -14,7 +14,15 @@ import torch
 from smpl_mimic import config
 from smpl_mimic.engine.curriculum import TrackerCurriculumCfg, TrackerCurriculumController
 from smpl_mimic.engine.optim import CapturableMuon, ModelEMA, compute_cosine_lr
-from smpl_mimic.sim.smpl_robot import FOOT_BODIES, SMPL_BODY_NAMES, SMPL_XML, get_spec, smpl_joint_names
+from smpl_mimic.sim.smpl_env import smpl_flat_tracking_env_cfg
+from smpl_mimic.sim.smpl_robot import (
+  FOOT_BODIES,
+  SMPL_ARTICULATION,
+  SMPL_BODY_NAMES,
+  SMPL_XML,
+  get_spec,
+  smpl_joint_names,
+)
 from smpl_mimic.wm.rewards import PHC_TRACK_MAX, phc_policy_reward
 
 
@@ -48,6 +56,23 @@ def test_smpl_spec_structure() -> None:
     assert any(
       g.name.startswith(f"{foot}_collision") for g in spec.body(foot).geoms
     )
+  for geom in spec.geoms:
+    assert geom.conaffinity == 0
+    assert geom.margin == pytest.approx(0.01)
+    assert geom.gap == pytest.approx(0.01)
+  for act in SMPL_ARTICULATION.actuators:
+    assert act.damping == 0.0
+    assert act.viscous_damping is not None and act.viscous_damping > 0.0
+
+  env_cfg = smpl_flat_tracking_env_cfg(play=False)
+  assert env_cfg.sim.nconmax == 300
+  assert env_cfg.sim.njmax == 512
+  assert env_cfg.sim.mujoco.impratio == pytest.approx(10.0)
+  assert env_cfg.sim.mujoco.ccd_iterations == 500
+  assert env_cfg.sim.mujoco.integrator == "implicitfast"
+  assert env_cfg.sim.mujoco.solver == "newton"
+  assert env_cfg.sim.mujoco.cone == "pyramidal"
+
   joint_names_file = config.AMASS_SMPL_DIR / "mjlab_test" / "joint_names.json"
   if joint_names_file.is_file():
     expected_joints = json.loads(joint_names_file.read_text())

@@ -105,9 +105,12 @@ def get_spec() -> mujoco.MjSpec:
     joint.damping[:] = 0.0
     joint.range[:] = (-180.0, 180.0)
 
-  # Disable body-body self-collision while preserving ground contact.
+  # Disable body-body self-collision while preserving ground contact, and align
+  # contact margin/gap with ProtoMotions Newton/MuJoCo-Warp settings.
   for geom in spec.geoms:
     geom.conaffinity = 0
+    geom.margin = 0.01
+    geom.gap = 0.01
   _exclude_adjacent_bodies(spec)
 
   for body_name in FOOT_BODIES:

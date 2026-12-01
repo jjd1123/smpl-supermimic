@@ -11,9 +11,9 @@
 - **MaxCoord（极大坐标表征）抑制长链误差累积**：广义坐标（GenCoord，关节角）下，骨盆或髋关节 `1°~2°` 的预测偏差会沿运动学链放大为足端/手端数十厘米的位置误差。采用全身 24 刚体世界系位姿与速度（`312` 维）转换到根系局部表征（`rep_state`, `364` 维），让世界模型和奖励函数直接在刚体笛卡尔/旋转空间对齐。
 
 ### 2. SMPL 物理资产与稳定 PD 执行器设计（`sim/smpl_robot.py`）
-- **控制频率对齐**：物理仿真步长设为 `1/120 s`（120Hz，`iterations=100, ls_iterations=50`），`decimation = 4`，策略控制频率严格对齐 AMASS 打包帧率 **30Hz（`dt = 1/30 s`）**。
-- **`viscous_damping` 抗饱和失稳**：SMPL 关节力矩上限设为 `500 N·m`。若把 `kd` 放在普通位置执行器的 `damping` 中，当总力矩被 `effort_limit` 截断时阻尼项也会一并失效，导致剧烈落地或急停时高频抖动。我们将执行器 `damping` 置 `0`，把全部阻尼写入关节的 **`viscous_damping`**，使 MuJoCo `implicitfast` 积分器在力矩饱和时依然保留物理粘滞阻尼。
-- **消除双重刚度与自碰撞干扰**：加载 `smpl_humanoid.xml` 后清空 XML 内置关节刚度/阻尼（由 `BuiltinPositionActuatorCfg` 接管），并将全部刚体 `conaffinity` 置 `0`、排除相邻刚体碰撞，仅保留与地面的接触检测（与 PHC 物理惯例一致）。
+- **控制频率与 ProtoMotions 求解器参数对齐**：物理仿真步长设为 `1/120 s`（120Hz，`integrator="implicitfast"`、`solver="newton"`、`cone="pyramidal"`、`impratio=10.0`、`iterations=100`、`ls_iterations=50`、`ccd_iterations=500`、`nconmax=300`、`njmax=512`），所有几何体设置 `margin = 0.01, gap = 0.01`，不使用静默屏蔽溢出警告的 `QuietSimulationCfg`；`decimation = 4`，策略控制频率严格对齐 AMASS 打包帧率 **30Hz（`dt = 1/30 s`）**。
+- **`viscous_damping` 抗饱和 NaN**：SMPL 关节力矩上限设为 `500 N·m`。在 **`mujoco-warp 4.0.1` / 上游 MuJoCo（`c4137ef7c`）** 中，只要执行器 `forcerange` 或关节 `jnt_actfrcrange` 发生饱和截断，`implicitfast` 积分器会强制将执行器阻尼的速度导数置 `0`；SMPL 轻肢体（`armature=0.02`）+ 高刚度（`kd=30~100`）一旦触顶失去隐式阻尼，120Hz 下会**在第 1 步直接炸成 `NaN`**。我们将执行器 `damping` 置 `0`，把全部阻尼写入关节的 **`viscous_damping`**（`dof_damping`），使 MuJoCo `implicitfast` 始终将 $M + \Delta t \cdot D$ 隐式并入质量矩阵，在力矩饱和时零发散。
+- **保留 `±180°` 三铰链限位并消除双重刚度与自碰撞干扰**：加载 `smpl_humanoid.xml` 后清空 XML 内置关节刚度/阻尼（由 `BuiltinPositionActuatorCfg` 接管），保留三铰链欧拉角 `[-180°, 180°]` 范围（不可照搬 PHC Y-up 球关节的窄限位，否则约 20% AMASS 正常动作会被错误截断），并将全部刚体 `conaffinity` 置 `0`、排除相邻刚体碰撞，仅保留与地面的接触检测。
 
 ### 3. 参考目标空间：`joint_window (1470-D)` vs `maxcoord_3d (2880-D)`
 `SMPLMaxCoordRepresentation` 同时支持两种目标表示：
@@ -39,16 +39,23 @@
 
 ## 二、实战踩坑与解决方案清单（Pitfalls & Fixes）
 
-### 坑 1：SMPL 在 MuJoCo 中直接照搬显式 PD 控制器瞬间数值爆炸（`NaN` 炸飞）
-- **现象**：PHC（IsaacGym / PhysX）与部分常规机器人脚本（如 `IdealPdActuatorCfg`）采用**显式 PD 力矩计算** $\tau = \text{clip}(k_p(q_{\text{ref}} - q) - k_d \dot{q}, \pm \tau_{\max})$ 再施加为电机外力。将这套 SMPL 参数（`kp = 300 ~ 1000`、`kd = 30 ~ 100`）直接搬到 MuJoCo 120Hz（$\Delta t = 1/120\text{ s}$）仿真时，机器人会在 **1～2 个物理子步内剧烈发散并瞬间炸成 `NaN`**。即便换成原生 `<position>` 执行器，若保留原 XML 关节参数或在执行器中填 `damping`，在剧烈落地触碰力矩上限 `500 N·m` 时仍会高频抖动发散。
-- **物理根因（三重叠加）**：
-  1. **显式阻尼超越数值稳定极限**：IsaacGym / PhysX 的关节 Drive 是**隐式求解（Implicit PD）**，而显式 PD 要求 $\frac{k_d \cdot \Delta t}{I_{\text{eff}}} < 2$。SMPL 手腕/脚趾/躯干自由度即便加上 `armature = 0.02`，有效惯量 $I_{\text{eff}}$ 仍只有 `0.02 ~ 0.05 kg·m²`，对应 $\frac{k_d \Delta t}{I_{\text{eff}}} \approx 12 \sim 42 \gg 2$，显式阻尼项每步反向过冲并指数放大；
-  2. **力矩饱和导致执行器 `kv` 阻尼失效**：MuJoCo `implicitfast` 积分器在 `<position>` 执行器触及 `forcerange = ±500 N·m` 饱和截断时，其速度偏导 $\partial \tau / \partial \dot{q} = 0$，饱和瞬间失去隐式阻尼保护；
-  3. **XML 遗留被动弹簧导致双重刚度与强行回零**：原版 `smpl_humanoid.xml` 在 `<joint>` 上写死了 `stiffness="800" damping="80"`（原用于 IsaacGym 解析 PD 参数），在 MuJoCo 中会被当成拉向 0 位的真实弹簧，不仅刚度翻倍还会强行把全身拽回 T-pose。
-- **解法（`sim/smpl_robot.py` 三步组合拳）**：
-  1. 彻底放弃显式 `IdealPdActuatorCfg`，改用 MuJoCo 原生 **`BuiltinPositionActuatorCfg`**，让刚度项进入隐式积分链路；
-  2. 加载 MJCF 后将所有非根关节的 XML `joint.stiffness` 和 `joint.damping` 清零；
-  3. 执行器内设 **`damping = 0.0`**，把全部 $k_d$ 写入关节的 **`viscous_damping`**（同时配置 `armature = 0.02`、`effort_limit = 500`），使 MuJoCo `implicitfast` 直接把 $M + \Delta t \cdot D$ 隐式并入质量矩阵——即便执行器力矩饱和打满，物理粘滞阻尼依然无条件稳定，零发散。
+### 坑 1：SMPL 在 MuJoCo-Warp 4.0.1 中显式 PD / `forcerange` / `jnt_actfrcrange` 饱和瞬间 `NaN` 爆炸
+- **现象**：将 PHC（IsaacGym / PhysX）的 SMPL 高刚度高阻尼参数（`kp = 300 ~ 1000`、`kd = 30 ~ 100`）搬到 MuJoCo 120Hz（$\Delta t = 1/120\text{ s}$）时，下面 **3 种看似合理的写法都会直接炸成 `NaN`**：
+  1. **Python 侧显式 PD**（如 `IdealPdActuatorCfg` 计算 $\tau = \text{clip}(k_p(q_{\text{ref}} - q) - k_d \dot{q}, \pm\tau_{\max})$ 再施加为外力）：**1～2 个物理子步内即炸成 `NaN`**；
+  2. **原生 `<position>` 执行器把 `kd` 放在 `damping`（`biasprm[2] = -kd`）并开启 `actuator_forcerange = ±500`**：重度动作或落地力矩触顶时高频振荡并炸成 `NaN`；
+  3. **照搬 ProtoMotions 旧版 `jnt_actfrcrange = ±500`（绕开 `actuator_forcerange`）**：在 `mujoco-warp == 4.0.1` 下，**实测第 1 步即 100% 触发 Cholesky / 速度爆炸 `NaN`**（实测 `impratio=10/1`、`ccd=500/50`、`margin=0.01/0.001` 三组消融全部在第 1 步 NaN）。
+- **物理与源码根因（为什么 SuperMimic G1 和 ProtoMotions 旧版没爆，而我们在 `mujoco_warp 4.0.1` 会爆？）**：
+  1. **G1 增益低 15～30 倍且跑 200Hz**：对比 `mjlab` 中 `g1_constants.py`，Unitree G1 按 $10\text{ Hz}$ 固有频率标定增益（`kp ≈ 14 ~ 99`、`kd ≈ 0.9 ~ 6.3`）配合 `200 Hz` 子步（$\Delta t = 0.005\text{ s}$），稳定数 $\frac{k_d \Delta t}{I_{\text{eff}}} \le 1.25 < 2$，处在舒适稳定区内；而 SMPL 加上 `armature = 0.02` 后 $\frac{k_d \Delta t}{I_{\text{eff}}} \approx 12 \sim 42 \gg 2$，显式 PD 必然指数发散；
+  2. **上游 MuJoCo & `mujoco_warp 4.0.1` 补齐了 `jnt_actfrcrange` 饱和导数清零**：
+     - `ProtoMotions` 锁定的依赖是旧版 **`mujoco-warp == 3.5.0.2` / `newton == 1.0.0`**，当时只对 `actuator_forcerange` 清零阻尼导数、**漏掉了 `jnt_actfrcrange`**，因此它的 `jnt_actfrcrange` 方案在 3.5.0.2 里还能带着隐式阻尼跑通；
+     - 随后上游 `google-deepmind/mujoco`（commit `c4137ef7c` / `aeb871ba1`）和 **`mujoco-warp == 4.0.1`**（`mujoco_warp/_src/derivative.py` 中 `_qderiv_actuator_passive_vel` 的 `_jnt_actfrc_clamped` 与 `_tendon_actfrc_clamped`）正式修掉了这个物理不一致：只要执行器或关节力矩被截断，速度偏导 $\partial \tau / \partial \dot{q}$ 立即强行置 `0.0`（防止非光滑饱和导数破坏 $M - \Delta t \cdot q_{\text{Deriv}}$ 的正定性导致 Cholesky 失败）。一旦轻肢体 SMPL 在落地或强跟踪瞬间触及力矩上限，执行器 `damping = 80 ~ 100` 瞬间归零，120Hz 物理步直接发散成 `NaN`；
+  3. **XML 遗留被动弹簧**：原始 `smpl_humanoid.xml` 在 `<joint>` 上写死了 `stiffness="800" damping="80"`（给 IsaacGym 解析参数用），直接进 MuJoCo 会变成拉向 0 位的真实弹簧（双重刚度 + 强行拽回 T-pose），而 G1 的 MJCF 没有这个问题。
+- **官方建议与我们的最终解法（`sim/smpl_robot.py` + `sim/smpl_env.py`）**：
+  DeepMind 官方 `doc/changelog.rst` 明确指出：饱和执行器不再贡献隐式阻尼后，轻肢体模型要么**大幅减小 `timestep`（如 960Hz，训练慢 8 倍）**、要么**调大 `armature`（失真动力学）**；而 `mjlab` 在 `v1.3.0`（`#1360`）专门提供了 `viscous_damping`（写入关节 `dof_damping`）来与执行器 `damping` 解耦：
+  1. 使用 MuJoCo 原生 **`BuiltinPositionActuatorCfg`**，让刚度项进入隐式积分链路；
+  2. 加载 MJCF 后将所有非根关节的 XML `joint.stiffness` 和 `joint.damping` 清零，并保留 `(-180°, 180°)` 三铰链范围（不可照搬 PHC Y-up 球关节的 `±5.625°/±60°` 窄限位，实测 AMASS 欧拉角拆解下约 20% 帧会越界）；
+  3. 执行器内设 **`damping = 0.0`**，把全部 $k_d$ 写入关节的 **`viscous_damping`**（同时配置 `armature = 0.02`、`effort_limit = 500`）：`derivative.py` 中被动关节粘滞阻尼永远不会被跳过，使 `implicitfast` 始终将 $M + \Delta t \cdot D$ 隐式并入质量矩阵——即便执行器力矩饱和打满，依然 **0 NaN 稳定运行**；
+  4. 对齐 ProtoMotions Newton/MuJoCo-Warp 接触参数：`impratio=10.0`、`ccd_iterations=500`、`geom.margin=0.01`、`geom.gap=0.01`、`nconmax=300`、`njmax=512`，并移除 `QuietSimulationCfg` 静默开关以暴露任何真实求解器溢出。
 
 ### 坑 2：SMPL 三铰链球关节解析 IK 的「欧拉孪生解跳变」（Euler Twin Flip）
 - **现象**：上游 `supermimic` 的 `AnalyticIK` 只支持每段刚体间 1～2 个铰链（适配 G1 机器人）；而 SMPL 除根关节外有 23 个球关节，每个球关节由 **3 个共点正交铰链（X-Y-Z 欧拉角）** 组成。对于同一个相对旋转矩阵 $R$，欧拉分解恒存在一对数学等价的孪生解 $(u_1, u_2, u_3)$ 与 $(u_1+\pi, \pi-u_2, u_3+\pi)$。若直接使用 XML 的 `[-180°, 180°]` 范围选取解，机器人在深蹲、高抬腿或大幅挥臂时，解析 IK 会在相邻两帧之间突然跳到另一支孪生解（关节角瞬变 $\pm 180°$），导致 `joint_limit` 惩罚与差分角速度瞬间爆炸。

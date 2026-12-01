@@ -247,6 +247,7 @@ def evaluate_checkpoint(
 
   per_clip_indexed: list[tuple[int, dict]] = []
   diag_accum: dict[str, list[float]] = {}
+  active_fsq_codes: list[torch.Tensor] = []
 
   with torch.no_grad():
     for off in range(0, len(selected_ids), env.num_envs):
@@ -289,9 +290,13 @@ def evaluate_checkpoint(
         motion.time_steps.clamp_(max=motion.motion.time_step_total - 2)
         actor_td, history_buf = _build_eval_actor_td(env, wm, actor, history_buf)
         actions = actor(actor_td)
-        if step % 10 == 0:
-          for k, v in actor.diagnostics(actor_td[:n]).items():
-            diag_accum.setdefault(k, []).append(float(v.detach().mean().item()))
+        active_diag = alive[:n] & ((step + 1) < clip_lens[:n])
+        if active_diag.any():
+          if getattr(actor, "quantizer", None) is not None and hasattr(actor, "encode"):
+            active_fsq_codes.append(actor.encode(actor_td[:n][active_diag]).cpu())
+          if step % 10 == 0:
+            for k, v in actor.diagnostics(actor_td[:n][active_diag]).items():
+              diag_accum.setdefault(k, []).append(float(v.detach().mean().item()))
         env.step(actions)
 
         ref_pos = motion.body_pos_w
@@ -349,6 +354,11 @@ def evaluate_checkpoint(
   diagnostics_summary = {
     k: round(float(np.mean(vals)), 3) for k, vals in diag_accum.items() if vals
   }
+  if active_fsq_codes and getattr(actor, "quantizer", None) is not None:
+    pooled_codes = torch.cat(active_fsq_codes, dim=0).to(device)
+    diagnostics_summary["FSQ/perplexity"] = round(
+      float(actor.quantizer.calculate_perplexity(pooled_codes).item()), 3
+    )
 
   return {
     "label": label,

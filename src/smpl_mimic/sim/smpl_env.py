@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
-import mujoco_warp as mjwarp
 import torch
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs.mdp.actions import JointPositionActionCfg
@@ -43,17 +41,6 @@ if TYPE_CHECKING:
 TRACKING_TASK_ID = "SMPL-Tracking-Flat-v0"
 MAXCOORD_TASK_ID = "SMPL-SuperMimic-MaxCoord-v0"
 BASE_RL_TASK_ID = "Mjlab-Tracking-Flat-Unitree-G1"
-
-
-@dataclass(kw_only=True)
-class QuietSimulationCfg(SimulationCfg):
-  """SimulationCfg that silences expected per-world solver iteration overflow logs."""
-
-  def apply_wp_opt(self, wp_opt: mjwarp.Option) -> None:
-    super().apply_wp_opt(wp_opt)
-    wp_opt.warn_overflow &= ~(
-      int(mjwarp.OverflowType.ITERATIONS) | int(mjwarp.OverflowType.LS_ITERATIONS)
-    )
 
 
 def smpl_flat_tracking_env_cfg(
@@ -98,11 +85,20 @@ def smpl_flat_tracking_env_cfg(
   )
   cfg.viewer.body_name = "Pelvis"
 
-  # 120 Hz physics, decimation 4 -> 30 Hz control matching AMASS packing.
-  cfg.sim = QuietSimulationCfg(
-    nconmax=256,
+  # 120 Hz physics, decimation 4 -> 30 Hz control aligned with ProtoMotions Newton/MuJoCo-Warp.
+  cfg.sim = SimulationCfg(
+    nconmax=300,
     njmax=512,
-    mujoco=MujocoCfg(timestep=1.0 / 120.0, iterations=100, ls_iterations=50),
+    mujoco=MujocoCfg(
+      timestep=1.0 / 120.0,
+      integrator="implicitfast",
+      solver="newton",
+      cone="pyramidal",
+      impratio=10.0,
+      iterations=100,
+      ls_iterations=50,
+      ccd_iterations=500,
+    ),
   )
   cfg.decimation = 4
 
