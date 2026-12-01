@@ -16,8 +16,8 @@
 smpl-supermimic/
 ├── pyproject.toml
 ├── third_party/
-│   ├── supermimic/                    # Upstream HybridRobotics/supermimic (editable)
-│   └── mjlab_research/                # Upstream HybridRobotics/mjlab_research (editable)
+│   ├── supermimic/                    # Upstream HybridRobotics/supermimic (git submodule, editable)
+│   └── mjlab_research/                # Upstream HybridRobotics/mjlab_research (git submodule, editable)
 ├── data/
 │   └── amass_smpl/                    # Packed AMASS train/test sets (mjlab_train_11313, mjlab_test)
 ├── src/smpl_mimic/
@@ -46,11 +46,25 @@ smpl-supermimic/
 
 ## Quick Start
 
-### 1. Verify Environment & Run Tests
+### 1. Clone & Install Environment
+
+Requires Python `3.13`, NVIDIA CUDA `12.6+` GPU, and [`uv`](https://docs.astral.sh/uv/):
 
 ```bash
-cd /root/smpl-supermimic
-.venv/bin/pytest -q tests/
+git clone --recursive https://github.com/jjd1123/smpl-supermimic.git
+cd smpl-supermimic
+
+# If you already cloned without --recursive:
+# git submodule update --init --recursive
+
+uv sync
+```
+
+Place (or symlink) your packed AMASS SMPL datasets under `data/amass_smpl/` (`mjlab_train_11313` and `mjlab_test`), or point `SMPL_MIMIC_DATA` to an existing data root:
+
+```bash
+ln -s /path/to/amass_smpl data/amass_smpl
+# or: export SMPL_MIMIC_DATA=/path/to/data
 ```
 
 ### 2. Train Default GPC-Style FSQ Tracker (`64 x 9` levels, 3D Goals + Curriculum)
